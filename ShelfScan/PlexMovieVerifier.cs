@@ -2,198 +2,413 @@
  * ShelfScan - Scans a media library for Plex naming compliance.
  * http://github.com/mrsilver76/shelfscan/
  *
+ * Copyright (C) 2025 Richard Lawrence
+ *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
+ * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
- *  
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this Options.  If not, see <https://www.gnu.org/licenses/>.
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 using System.Text.RegularExpressions;
 
 namespace ShelfScan
 {
-    public sealed class PlexMovieVerifier
+    /// <summary>
+    /// Plex verification methods for movie files.
+    /// </summary>
+    internal sealed partial class PlexMovieVerifier
     {
-        // Extras suffixes for inline local extras
-        private static readonly string[] InlineExtraSuffixes =
-        [
-            "-behindthescenes", "-deleted", "-featurette", "-interview",
-            "-scene", "-short", "-trailer", "-other"
-        ];
-
-        // Valid subdirectories for extras
-        private static readonly string[] ExtraSubdirectories =
-        [
-            "Behind The Scenes", "Deleted Scenes", "Featurettes", "Interviews",
-            "Scenes", "Shorts", "Trailers", "Other"
-        ];
+        /// <summary>The most characters Plex allows in an edition name.</summary>
+        private const int MaxEditionLength = 32;
 
         /// <summary>
-        /// Verify a movie file against Plex naming rules.
+        /// Verify a movie file against Plex naming rules. Every problem found is recorded.
         /// </summary>
-        /// <param name="filePath"></param>
-        /// <returns></returns>
-        /// 
+        /// <param name="filePath">Full path of the movie file.</param>
+        /// <param name="rootFolder">Folder being scanned. A file directly in it skips the folder checks.</param>
+        /// <returns>True if all naming rules pass, otherwise false.</returns>
         public static bool VerifyMovies(string filePath, string rootFolder)
         {
             string fileName = Path.GetFileName(filePath);
+            string fileNameNoExt = Path.GetFileNameWithoutExtension(fileName);
             string folderPath = Path.GetDirectoryName(filePath)!;
             string parentFolder = Path.GetFileName(folderPath);
 
-            string cleanFolderName = StripBrackets(parentFolder);
-
-            // 1. Check for extras in subdirectory
-            if (Array.Exists(ExtraSubdirectories, s => s.Equals(cleanFolderName, StringComparison.OrdinalIgnoreCase)))
+            // Extras are not checked
+            if (IsExtrasFolder(parentFolder))
                 return true;
 
-            // 2. Check for inline extras in filename
-            foreach (var extra in InlineExtraSuffixes)
-                if (fileName.EndsWith(extra + Path.GetExtension(filePath), StringComparison.OrdinalIgnoreCase))
-                    return true;
+            if (PlexCommonVerifier.HasExtraSuffix(filePath))
+                return true;
 
-            string fileNameNoExt = Path.GetFileNameWithoutExtension(fileName);
+            bool allGood = true;
+            bool inRoot = IsSameFolder(folderPath, rootFolder);
 
-            // 3. Validate { } blocks (ignore {edition-*} in filename, enforce others only if not in root)
-            bool inRoot = string.Equals(Path.GetFullPath(folderPath).TrimEnd('\\'),
-                                        Path.GetFullPath(rootFolder).TrimEnd('\\'),
-                                        StringComparison.OrdinalIgnoreCase);
-
-            // Tests for when not in root folder
+            // A file directly in the scanned folder has no movie folder to compare with
             if (!inRoot)
             {
-                var fileBraceMatches = Regex.Matches(fileNameNoExt, @"\{.*?\}");
-                foreach (Match match in fileBraceMatches)
-                {
-                    string content = match.Value;
-                    if (content.StartsWith("{edition-", StringComparison.OrdinalIgnoreCase))
-                        continue;
+                if (!CheckBlocksExistIn(filePath, fileNameNoExt, "filename", parentFolder, "folder"))
+                    allGood = false;
 
-                    if (!parentFolder.Contains(content, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Console.WriteLine($"\n{filePath}\n  Block '{content}' in filename must also exist in folder");
-                        return false;
-                    }
-                }
-
-                var folderBraceMatches = Regex.Matches(parentFolder, @"\{.*?\}");
-                foreach (Match match in folderBraceMatches)
-                {
-                    string content = match.Value;
-                    if (content.StartsWith("{edition-", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    if (!fileNameNoExt.Contains(content, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Console.WriteLine($"\n{filePath}\n  Block '{content}' in folder must also exist in filename");
-                        return false;
-                    }
-                }
+                if (!CheckBlocksExistIn(filePath, parentFolder, "folder", fileNameNoExt, "filename"))
+                    allGood = false;
             }
 
-            // 4. Strip { } and [ ] for core validation only
-            string coreName = Regex.Replace(fileNameNoExt, @"(\{.*?\}|\[.*?\])", "").Trim();
+            // The core name checks do not depend on the folder, so they always run
+            if (!VerifyCoreName(filePath, fileNameNoExt))
+                allGood = false;
 
-            // Step 5: core name validation
-            // Capture title, year, and anything after the year
-            string corePattern = @"^(?<title>.+?) ?\((?<year>\d{4})\)(?<after>.*)$";
-            Regex coreRegex = new(corePattern, RegexOptions.IgnoreCase);
-            var coreMatch = coreRegex.Match(coreName);
+            if (!inRoot && !CheckFolderMatchesFileName(filePath, fileNameNoExt, parentFolder))
+                allGood = false;
 
-            if (!coreMatch.Success)
-            {
-                Console.WriteLine($"\n{filePath}\n  Invalid naming format. Expected 'Movie Name (YYYY){{optional split}}'");
-                return false;
-            }
+            string? movieFolder = null;
 
-            string titlePart = coreMatch.Groups["title"].Value.Trim();
-            string yearStr = coreMatch.Groups["year"].Value.Trim();
-            string afterYear = coreMatch.Groups["after"].Value.Trim();
-
-            // Step 5a: More specific diagnostics for title/year
-            if (string.IsNullOrEmpty(titlePart))
-            {
-                Console.WriteLine($"\n{filePath}\n  Missing or malformed title before year.");
-                return false;
-            }
-            else if (!Regex.IsMatch(yearStr, @"^\d{4}$"))
-            {
-                Console.WriteLine($"\n{filePath}\n  Year must be 4 digits. Found '{yearStr}'.");
-                return false;
-            }
-
-            // Step 5b: validate split / additional text
-            if (!string.IsNullOrEmpty(afterYear))
-            {
-                if (!afterYear.StartsWith("-", StringComparison.CurrentCulture))
-                {
-                    // Extra text without dash
-                    Console.WriteLine($"\n{filePath}\n  Additional text after year is technically invalid: '{afterYear}'");
-                    return false;
-                }
-                else
-                {
-                    // Dash exists, must match split/part pattern
-                    string splitPattern = @"^- (cd\d+|disc\d+|disk\d+|dvd\d+|part\d+|pt\d+)$";
-                    if (!Regex.IsMatch(afterYear, splitPattern, RegexOptions.IgnoreCase))
-                    {
-                        Console.WriteLine($"\n{filePath}\n  Split/part tag format incorrect. Expected ' - pt1', ' - CD2', etc.");
-                        return false;
-                    }
-                }
-            }
-
-            // 6. Validate year
-            if (!int.TryParse(yearStr, out int year) || year < 1900 || year > DateTime.Now.Year + 1)
-            {
-                Console.WriteLine($"\n{filePath}\n  Invalid year '{yearStr}'. Must be between 1900 and {DateTime.Now.Year + 1}");
-                return false;
-            }
-
-            // 7. Validate folder consistency if not in root
             if (!inRoot)
+                movieFolder = parentFolder;
+
+            if (!VerifyBlocks(filePath, fileName, movieFolder))
+                allGood = false;
+
+            if (!PlexCommonVerifier.CheckSplitParts(filePath))
+                allGood = false;
+
+            return allGood;
+        }
+
+        /// <summary>
+        /// Check the { } blocks in the file name and, if there is one, the movie folder name.
+        /// Every problem found is recorded.
+        /// </summary>
+        /// <param name="filePath">Full path of the file.</param>
+        /// <param name="fileName">File name with its extension.</param>
+        /// <param name="folderName">Name of the movie folder, or null if the file is in the scanned folder.</param>
+        /// <returns>True if all blocks are valid.</returns>
+        private static bool VerifyBlocks(string filePath, string fileName, string? folderName)
+        {
+            bool allGood = true;
+
+            if (!CheckAllowedBlocks(filePath, fileName, "filename"))
+                allGood = false;
+
+            if (!PlexCommonVerifier.CheckIdBlocks(filePath, fileName, "filename"))
+                allGood = false;
+
+            if (!PlexCommonVerifier.CheckNoSquareBracketIds(filePath, fileName, "filename"))
+                allGood = false;
+
+            if (!CheckEditionLength(filePath, fileName, "filename"))
+                allGood = false;
+
+            if (folderName == null)
+                return allGood;
+
+            if (!CheckAllowedBlocks(filePath, folderName, "folder"))
+                allGood = false;
+
+            if (!PlexCommonVerifier.CheckIdBlocks(filePath, folderName, "folder"))
+                allGood = false;
+
+            if (!PlexCommonVerifier.CheckNoSquareBracketIds(filePath, folderName, "folder"))
+                allGood = false;
+
+            if (!CheckEditionLength(filePath, folderName, "folder"))
+                allGood = false;
+
+            return allGood;
+        }
+
+        /// <summary>
+        /// Check that every edition name in a name is at most 32 characters, as in
+        /// '{edition-Director's Cut}'.
+        /// </summary>
+        /// <param name="filePath">Full path of the file, used to record any problem.</param>
+        /// <param name="name">The file or folder name to check.</param>
+        /// <param name="nameLabel">What the name is, for the message: "filename" or "folder".</param>
+        /// <returns>True if every edition name is short enough.</returns>
+        private static bool CheckEditionLength(string filePath, string name, string nameLabel)
+        {
+            bool allGood = true;
+
+            foreach (string block in PlexCommonVerifier.GetBraceBlocks(name))
             {
-                // Remove [ ] and {edition-*} from both folder and filename for core comparison
-                string coreFolderName = Regex.Replace(parentFolder, @"(\[.*?\]|\{edition-.*?\})", "", RegexOptions.IgnoreCase).Trim();
-                string fileCoreForFolder = Regex.Replace(fileNameNoExt, @"(\[.*?\]|\{edition-.*?\})", "", RegexOptions.IgnoreCase).Trim();
+                if (!PlexCommonVerifier.TryGetBlockParts(block, out string kind, out string editionName) || kind != "edition")
+                    continue;
 
-                // Remove optional split from filename
-                fileCoreForFolder = Regex.Replace(fileCoreForFolder,
-                                  @" - (cd\d+|disc\d+|disk\d+|dvd\d+|part\d+|pt\d+)$",
-                                  "", RegexOptions.IgnoreCase).Trim();
+                if (editionName.Length <= MaxEditionLength)
+                    continue;
 
-                if (!fileCoreForFolder.Equals(coreFolderName, StringComparison.OrdinalIgnoreCase))
-                {
-                    Console.WriteLine($"\n{filePath}\n  Folder name '{parentFolder}' does not match the filename base (ignoring optional split, {{edition-*}}, and [tags]).");
-                    return false;
-                }
+                PlexCommonVerifier.RecordProblem(filePath, $"Edition '{editionName}' in {nameLabel} is {editionName.Length} characters. Plex allows at most {MaxEditionLength}.");
+                allGood = false;
             }
 
-            // 8. Verify if the tags in square brackets aren't supposed to be in curly braces
-            if (!PlexCommonVerifier.ValidateSquareBracketTags(filePath))
-                return false;
+            return allGood;
+        }
+
+        /// <summary>
+        /// Check that every { } block in a name is an IMDb ID, a TMDB ID or an edition.
+        /// </summary>
+        /// <param name="filePath">Full path of the file, used to record any problem.</param>
+        /// <param name="name">The file or folder name to check.</param>
+        /// <param name="nameLabel">What the name is, for the message: "filename" or "folder".</param>
+        /// <returns>True if every block is one of those.</returns>
+        private static bool CheckAllowedBlocks(string filePath, string name, string nameLabel)
+        {
+            bool allGood = true;
+
+            foreach (string block in PlexCommonVerifier.GetBraceBlocks(name))
+            {
+                // A TVDB ID is a known block but only TV names use it
+                if (PlexCommonVerifier.TryGetBlockParts(block, out string kind, out _) && kind != "tvdb")
+                    continue;
+
+                PlexCommonVerifier.RecordProblem(filePath, $"Block '{block}' in {nameLabel} is not allowed in a movie name. Use {{imdb-tt...}}, {{tmdb-...}} or {{edition-...}}.");
+                allGood = false;
+            }
+
+            return allGood;
+        }
+
+        /// <summary>
+        /// Verify the core of a movie name: title, year, optional split part and year range. { } and
+        /// [ ] blocks are ignored. Every problem found is recorded.
+        /// </summary>
+        /// <param name="filePath">Full path of the file.</param>
+        /// <param name="fileNameNoExt">File name without its extension.</param>
+        /// <returns>True if the core name is valid.</returns>
+        private static bool VerifyCoreName(string filePath, string fileNameNoExt)
+        {
+            string coreName = PlexCommonVerifier.RemoveBraceBlocks(fileNameNoExt);
+            coreName = PlexCommonVerifier.RemoveSquareBlocks(coreName).Trim();
+
+            int yearStart = FindYearStart(coreName);
+            if (yearStart < 0)
+            {
+                // Everything below needs the title and year, so stop here
+                return PlexCommonVerifier.RecordProblem(filePath, "Invalid naming format. Expected 'Movie Name (YYYY){optional split}'");
+            }
+
+            string title = coreName[..yearStart].Trim();
+            string yearText = coreName.Substring(yearStart + 1, 4);
+            string afterYear = coreName[(yearStart + 6)..].Trim();
+            bool allGood = true;
+
+            if (!CheckTitleBeforeYear(filePath, title))
+                allGood = false;
+
+            if (!CheckSpaceBeforeYear(filePath, coreName, yearStart))
+                allGood = false;
+
+            if (!CheckTextAfterYear(filePath, afterYear))
+                allGood = false;
+
+            if (!CheckYearRange(filePath, yearText))
+                allGood = false;
+
+            return allGood;
+        }
+
+        /// <summary>
+        /// Find the year in brackets, such as (2019), after at least one character of title.
+        /// </summary>
+        /// <param name="name">The name to search.</param>
+        /// <returns>The position of the opening bracket, or -1 if there is no year.</returns>
+        private static int FindYearStart(string name)
+        {
+            Match match = YearAfterTitleRegex().Match(name);
+            if (!match.Success)
+                return -1;
+
+            return match.Groups[1].Index;
+        }
+
+        /// <summary>
+        /// Matches any one character and then a year in brackets, such as " (2019)" in
+        /// "Movie (2019)". The first character makes sure there is a title before the year.
+        /// Group 1 is the year with its brackets, "(2019)".
+        /// </summary>
+        /// <returns>The regex.</returns>
+        [GeneratedRegex(@".(\([0-9]{4}\))")]
+        private static partial Regex YearAfterTitleRegex();
+
+        /// <summary>
+        /// Check that there is a title before the year.
+        /// </summary>
+        /// <param name="filePath">Full path of the file.</param>
+        /// <param name="title">The text before the year.</param>
+        /// <returns>True if the title is not empty.</returns>
+        private static bool CheckTitleBeforeYear(string filePath, string title)
+        {
+            if (title.Length > 0)
+                return true;
+
+            return PlexCommonVerifier.RecordProblem(filePath, "Missing or malformed title before year.");
+        }
+
+        /// <summary>
+        /// Check that a space comes before the year, as in 'Title (2019)'.
+        /// </summary>
+        /// <param name="filePath">Full path of the file.</param>
+        /// <param name="coreName">The name without its { } and [ ] blocks.</param>
+        /// <param name="yearStart">Position of the opening bracket of the year.</param>
+        /// <returns>True if the character before the year is a space.</returns>
+        private static bool CheckSpaceBeforeYear(string filePath, string coreName, int yearStart)
+        {
+            if (coreName[yearStart - 1] == ' ')
+                return true;
+
+            return PlexCommonVerifier.RecordProblem(filePath, "Missing space before the year. Expected 'Movie Name (YYYY)'.");
+        }
+
+        /// <summary>
+        /// Check the text after the year. It must be empty or a split part such as ' - pt1'.
+        /// </summary>
+        /// <param name="filePath">Full path of the file.</param>
+        /// <param name="afterYear">The text after the year, trimmed.</param>
+        /// <returns>True if the text is valid.</returns>
+        private static bool CheckTextAfterYear(string filePath, string afterYear)
+        {
+            if (afterYear.Length == 0)
+                return true;
+
+            if (!afterYear.StartsWith('-'))
+                return PlexCommonVerifier.RecordProblem(filePath, $"Additional text after year is technically invalid: '{afterYear}'");
+
+            // The leading space lets the text match the ' - ' that comes before a split part. Nothing may come before it.
+            bool isSplitPart = PlexCommonVerifier.TryGetSplitSetName($" {afterYear}", out string setName) && setName.Length == 0;
+
+            if (!isSplitPart)
+                return PlexCommonVerifier.RecordProblem(filePath, "Split/part tag format incorrect. Expected ' - pt1', ' - CD2', etc.");
 
             return true;
         }
 
         /// <summary>
-        /// Removes [bracketed] sections from a name. These are ignored in Plex naming.
+        /// Check that the year is between 1900 and next year. This ensures that you don't
+        /// have a film from the future or from a time when movies didn't exist.
         /// </summary>
-        /// <param name="name"></param>
-        /// <returns></returns>
-        private static string StripBrackets(string name)
+        /// <param name="filePath">Full path of the file.</param>
+        /// <param name="yearText">The four digits of the year.</param>
+        /// <returns>True if the year is in range.</returns>
+        private static bool CheckYearRange(string filePath, string yearText)
         {
-            if (string.IsNullOrEmpty(name))
-                return "";
+            int latestYear = DateTime.Now.Year + 1;
+            bool isNumber = int.TryParse(yearText, out int year);
+            bool isInRange = year >= 1900 && year <= latestYear;
 
-            return Regex.Replace(name, @"\s*\[[^\]]*\]", ""); // remove [ ... ] blocks
+            if (isNumber && isInRange)
+                return true;
+
+            return PlexCommonVerifier.RecordProblem(filePath, $"Invalid year '{yearText}'. Must be between 1900 and {latestYear}");
+        }
+
+        /// <summary>
+        /// Check that every { } block in one name also exists in the other, ignoring {edition-*} blocks.
+        /// </summary>
+        /// <param name="filePath">Full path of the file, used to record any problem.</param>
+        /// <param name="name">The name whose blocks are looked up.</param>
+        /// <param name="nameLabel">What the name is, for the message: "filename" or "folder".</param>
+        /// <param name="otherName">The name that must hold the same blocks.</param>
+        /// <param name="otherLabel">What the other name is, for the message.</param>
+        /// <returns>True if every block is found in the other name.</returns>
+        private static bool CheckBlocksExistIn(string filePath, string name, string nameLabel, string otherName, string otherLabel)
+        {
+            bool allGood = true;
+
+            foreach (string block in PlexCommonVerifier.GetBraceBlocks(name))
+            {
+                if (PlexCommonVerifier.TryGetBlockParts(block, out string kind, out _) && kind == "edition")
+                    continue;
+
+                if (otherName.Contains(block, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                PlexCommonVerifier.RecordProblem(filePath, $"Block '{block}' in {nameLabel} must also exist in {otherLabel}");
+                allGood = false;
+            }
+
+            return allGood;
+        }
+
+        /// <summary>
+        /// Check that the movie folder name matches the file name, ignoring [tags], {edition-*} and
+        /// a split part.
+        /// </summary>
+        /// <param name="filePath">Full path of the file, used to record any problem.</param>
+        /// <param name="fileNameNoExt">File name without its extension.</param>
+        /// <param name="parentFolder">Name of the folder holding the file.</param>
+        /// <returns>True if the two names match.</returns>
+        private static bool CheckFolderMatchesFileName(string filePath, string fileNameNoExt, string parentFolder)
+        {
+            string folderCore = RemoveTags(parentFolder);
+            string fileCore = RemoveSplitPart(RemoveTags(fileNameNoExt));
+
+            if (fileCore.Equals(folderCore, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return PlexCommonVerifier.RecordProblem(filePath, $"Folder name '{parentFolder}' does not match the filename base (ignoring optional split, {{edition-*}}, and [tags]).");
+        }
+
+        /// <summary>
+        /// Remove [ ] blocks and { } blocks from a name, and close the gaps they leave. The order
+        /// of tags does not matter to Plex, and CheckBlocksExistIn compares the { } blocks.
+        /// </summary>
+        /// <param name="name">File or folder name.</param>
+        /// <returns>The name without those blocks, with single spaces.</returns>
+        private static string RemoveTags(string name)
+        {
+            // Remove ID blocks as well as editions, so IDs in a different order still match.
+            string result = PlexCommonVerifier.RemoveSquareBlocks(name);
+            result = PlexCommonVerifier.RemoveBraceBlocks(result);
+
+            return string.Join(' ', result.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        }
+
+        /// <summary>
+        /// Remove a split part such as ' - pt1' from the end of a name.
+        /// </summary>
+        /// <param name="name">File name without its extension.</param>
+        /// <returns>The trimmed name without the split part.</returns>
+        private static string RemoveSplitPart(string name)
+        {
+            if (PlexCommonVerifier.TryGetSplitSetName(name, out string setName))
+                return setName;
+
+            return name;
+        }
+
+        /// <summary>
+        /// Check if a folder is one that holds extras for a movie. Square-bracket tags in the name are ignored.
+        /// </summary>
+        /// <param name="folderName">Name of the folder.</param>
+        /// <returns>True if it is an extras folder.</returns>
+        private static bool IsExtrasFolder(string folderName)
+        {
+            string cleanName = PlexCommonVerifier.RemoveSquareBlocks(folderName).Trim();
+
+            return PlexCommonVerifier.IsExtrasFolderName(cleanName);
+        }
+
+        /// <summary>
+        /// Check if two folder paths are the same folder, ignoring case.
+        /// </summary>
+        /// <param name="folderPath">First folder path.</param>
+        /// <param name="otherFolderPath">Second folder path.</param>
+        /// <returns>True if both are the same folder.</returns>
+        private static bool IsSameFolder(string folderPath, string otherFolderPath)
+        {
+            // Trim both "/" and "\" separators, so a trailing slash on Linux and macOS does not matter.
+            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folderPath)),
+                                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(otherFolderPath)),
+                                 StringComparison.OrdinalIgnoreCase);
         }
     }
 }
