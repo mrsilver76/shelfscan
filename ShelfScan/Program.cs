@@ -2,9 +2,11 @@
  * ShelfScan - Scans a media library for Plex naming compliance.
  * http://github.com/mrsilver76/shelfscan/
  *
+ * Copyright (C) 2025 Richard Lawrence
+ *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
+ * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *  
  * This program is distributed in the hope that it will be useful,
@@ -13,33 +15,59 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this Options.  If not, see <https://www.gnu.org/licenses/>.
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 using System.Globalization;
-using System.Reflection;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace ShelfScan
 {
-    internal sealed class Program
+    /// <summary>
+    /// Entry point: finds the media files, runs the verifiers and prints the report.
+    /// </summary>
+    internal sealed partial class Program
     {
-        /// <summary>Folder to scan for content</summary>
-        public static string FolderToScan { get; set; } = "";
+        /// <summary>
+        /// Runs the scan and returns the exit code: 0 all files passed, 1 invalid files found,
+        /// 2 the program could not do the job. A usage error ends the program in place with 2.
+        /// </summary>
+        /// <param name="args">Command line arguments.</param>
+        /// <returns>The exit code.</returns>
+        static int Main(string[] args)
+        {
+            // Let's go UTF8
+            try
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+            }
+            catch (IOException)
+            {
+                // Terminal doesn't support UTF8, which we'll ignore but also assume
+                // it probably won't support colour either.
+                Globals.UseColour = false;
+            }
 
-        /// <summary>If set to true then files that pass testing will be shown</summary>
-        public static bool ShowPasses { get; set; }
+            try
+            {
+                return (int)ScanFolder(args);
+            }
+            catch (Exception ex)
+            {
+                // Nothing else should end the program with a stack trace, so say what happened and fail
+                Console.WriteLine();
+                Console.WriteLine($"Error: ShelfScan stopped unexpectedly: {ex.Message}");
+                return (int)Globals.ExitCode.ProgramFailed;
+            }
+        }
 
-        /// <summary>If set to true, then perform self-test mode (for development only)</summary>
-        public static bool SelfTest { get; set; }
-
-        /// <summary>Type of media being scanned: "movie" or "tv"</summary>
-        public static string MediaType { get; set; } = "";
-
-        /// <summary>Version of this application.</summary>
-        public static Version AppVersion { get; } = Assembly.GetExecutingAssembly().GetName().Version!;
-
-        static void Main(string[] args)
+        /// <summary>
+        /// Scans the folder given on the command line and prints the report.
+        /// </summary>
+        /// <param name="args">Command line arguments.</param>
+        /// <returns>0 if every file passed or none were found, 1 if invalid files were found, 2 if the scan failed.</returns>
+        private static Globals.ExitCode ScanFolder(string[] args)
         {
             // Parse command line arguments
             CommandLineParser.ParseArguments(args);
@@ -47,30 +75,35 @@ namespace ShelfScan
             // Show the header with GPL notice
             ShowHeader(true);
 
-            if (SelfTest)
-            {
-                SelfTestRunner.RunSelfTests();
-                Environment.Exit(0);
-            }
+            if (Globals.SelfTest)
+                return SelfTestRunner.RunSelfTests();
 
-            // Get all .mkv, .mp4 and .avi files recursively. In the future we may add music.
+            // Get all video files (see Globals.MediaExtensions) recursively. In the future we may add music.
             Console.WriteLine();
-            Console.WriteLine($"Searching for content in {FolderToScan}...");
+            Console.WriteLine($"Searching for content in {Globals.FolderToScan}...");
 
             List<string> files = [];
             try
             {
-                AddMediaFiles(FolderToScan, files, [".mkv", ".mp4", ".avi"]);
+                AddMediaFiles(Globals.FolderToScan, files, Globals.MediaExtensions);
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"Error scanning files: {ex.Message}");
-                Environment.Exit(-1);
+                return Globals.ExitCode.ProgramFailed;
             }
 
             // If no override type defined, then try to auto-detect based on folder structure
-            if (string.IsNullOrEmpty(MediaType))
-                MediaType = GuessMediaType(files);
+            if (string.IsNullOrEmpty(Globals.MediaType))
+                Globals.MediaType = GuessMediaType(files);
+
+            // Nothing to check
+            if (files.Count == 0)
+            {
+                Console.WriteLine();
+                Console.WriteLine("No media files found.");
+                return Globals.ExitCode.Passed;
+            }
 
             // Now process each file
             int total = files.Count;
@@ -79,14 +112,13 @@ namespace ShelfScan
             bool isValid;
 
             Console.WriteLine();
-            Console.WriteLine($"========= BEGIN {MediaType.ToUpper(CultureInfo.CurrentCulture)} REPORT =========");
+            Console.WriteLine($"========= BEGIN {Globals.MediaType.ToUpper(CultureInfo.CurrentCulture)} REPORT =========");
 
             // Show some disclaimer text
-
             Console.WriteLine();
             Console.WriteLine("Beta notice:");
             Console.WriteLine();
-            Console.WriteLine($"This tool is an early beta (v{AppVersion.Major}.{AppVersion.Minor}.{AppVersion.Revision}). There may be mistakes in the logic.");
+            Console.WriteLine($"This tool is an early beta (v{Globals.AppVersion.Major}.{Globals.AppVersion.Minor}.{Globals.AppVersion.Revision}). There may be mistakes in the logic.");
             Console.WriteLine("If you encounter any issues or incorrect results, please report them on GitHub.");
             Console.WriteLine();
             Console.WriteLine("Strict file format checking:");
@@ -97,37 +129,44 @@ namespace ShelfScan
             Console.WriteLine("Resources:");
             Console.WriteLine();
             Console.WriteLine("- https://support.plex.tv/articles/naming-and-organizing-your-tv-show-files/");
-            Console.WriteLine("- https://support.plex.tv/articles/naming-and-organizing-your-movie-files/");
+            Console.WriteLine("- https://support.plex.tv/articles/naming-and-organizing-your-movie-media-files/");
             Console.WriteLine();
-            Console.WriteLine("Scan results:");
 
             // Loop through each file and verify
             foreach (var file in files)
             {
-                if (MediaType == "movie")
-                    isValid = PlexMovieVerifier.VerifyMovies(file, FolderToScan);
-                else
-                    isValid = PlexShowVerifier.VerifyShow(file);
+                try
+                {
+                    if (Globals.MediaType == "movie")
+                        isValid = PlexMovieVerifier.VerifyMovies(file, Globals.FolderToScan);
+                    else
+                        isValid = PlexShowVerifier.VerifyShow(file);
+                }
+                catch (Exception ex)
+                {
+                    // One unreadable file must not lose the whole report, so record it and carry on
+                    Globals.AddProblem(file, $"Could not be checked: {ex.Message}");
+                    isValid = false;
+                }
 
                 // Tally results
                 if (isValid)
-                {
                     validCount++;
-                    if (ShowPasses)
-                        Console.WriteLine($"\n{file}\n  PASSED verification.");
-                }
                 else
                     invalidCount++;
             }
 
+            // The verifiers only record problems, so write them out now
+            ReportGenerator.WriteTextReport(files);
+
             // Show summary
+            Console.WriteLine("Summary:");
             Console.WriteLine();
-            Console.WriteLine($"Summary:");
-            Console.WriteLine();
-            Console.WriteLine($"Valid files:          {validCount,6:N0}");
             Console.WriteLine($"Invalid files:        {invalidCount,6:N0}");
+            Console.WriteLine($"Valid files:          {validCount,6:N0}");
             Console.WriteLine($"Total files checked:  {total,6:N0}");
 
+            // A bit of fun
             float pc = (float)(validCount * 100.0) / (float)total;
             string niceMessage = pc switch
             {
@@ -137,27 +176,32 @@ namespace ShelfScan
                 >= 85.0f => "(good effort)",
                 _ => ""
             };
-            Console.WriteLine($"Correctness:          {pc,6:N2}% {niceMessage}");
+            string correctness = $"Correctness:          {pc,6:N2}%";
+            if (niceMessage.Length > 0)
+                correctness += " " + niceMessage;
+
+            Console.WriteLine(correctness);
 
             Console.WriteLine();
-            Console.WriteLine($"========== END {MediaType.ToUpper(CultureInfo.CurrentCulture)} REPORT ==========");
-            Environment.Exit(0);
+            Console.WriteLine($"========== END {Globals.MediaType.ToUpper(CultureInfo.CurrentCulture)} REPORT ==========");
+
+            if (invalidCount > 0)
+                return Globals.ExitCode.InvalidFiles;
+
+            return Globals.ExitCode.Passed;
         }
 
         /// <summary>
         /// Simple heuristic to guess if the folder contains movies or TV shows. The
-        /// user can ovverride this with a command line argument.
+        /// user can override this with a command line argument.
         /// </summary>
-        /// <param name="folder">Path to content</param>
-        /// <param name="files">List</param>
-        /// <returns></returns>
+        /// <param name="files">Full paths of the media files found.</param>
+        /// <returns>"tv" if any path contains an SxxExx pattern, otherwise "movie".</returns>
         private static string GuessMediaType(List<string> files)
         {
             // Look for SxxExx patterns in filenames to indicate TV shows
-            Regex tvPattern = new(@"S\d{1,2}E\d{1,2}", RegexOptions.IgnoreCase);
-
             foreach (var file in files)
-                if (tvPattern.IsMatch(file))
+                if (TvEpisodeRegex().IsMatch(file))
                     return "tv";
 
             // Default to movie
@@ -165,12 +209,20 @@ namespace ShelfScan
         }
 
         /// <summary>
+        /// Matches an SxxExx pattern with one or two digits each, such as S1E5 or s01e05, ignoring
+        /// case. It is only a guess at the media type, so it is looser than the TV episode check.
+        /// </summary>
+        /// <returns>The regex.</returns>
+        [GeneratedRegex(@"S\d{1,2}E\d{1,2}", RegexOptions.IgnoreCase)]
+        private static partial Regex TvEpisodeRegex();
+
+        /// <summary>
         /// Display the application header. If showGPL is true, also show the GPL license notice.
         /// </summary>
-        /// <param name="showGPL"></param>
+        /// <param name="showGPL">True to show the licence notice under the version line.</param>
         public static void ShowHeader(bool showGPL = false)
         {
-            Console.WriteLine($"ShelfScan v{AppVersion.Major}.{AppVersion.Minor}.{AppVersion.Revision} - Scans a media library for Plex naming compliance.");
+            Console.WriteLine($"ShelfScan v{Globals.AppVersion.Major}.{Globals.AppVersion.Minor}.{Globals.AppVersion.Revision} - Scans a media library for Plex naming compliance.");
             if (showGPL)
             {
                 Console.WriteLine("http://github.com/mrsilver76/shelfscan/");
@@ -178,32 +230,59 @@ namespace ShelfScan
                 Console.WriteLine("This program is free software: you can redistribute it and/or modify");
                 Console.WriteLine("it under the terms of the GNU General Public License as published by");
                 Console.WriteLine("the Free Software Foundation, either version 2 of the License, or");
-                Console.WriteLine("at your option) any later version.");
+                Console.WriteLine("(at your option) any later version.");
             }
         }
 
         /// <summary>
         /// Add all media files in the specified folder and its subfolders to the list. Ignores
-        /// any "Plex Versions" folders.
+        /// any folder in Globals.SkippedFolders. A folder that cannot be read is reported and skipped,
+        /// and the scan carries on with the rest.
         /// </summary>
-        /// <param name="folder">Root folder</param>
-        /// <param name="files">List to add files to</param>
-        /// <param name="extensions">Extensions to include</param>
+        /// <param name="folder">Root folder.</param>
+        /// <param name="files">List to add files to.</param>
+        /// <param name="extensions">Extensions to include, with the leading dot.</param>
         public static void AddMediaFiles(string folder, List<string> files, IEnumerable<string> extensions)
         {
-            foreach (var dir in Directory.EnumerateDirectories(folder))
+            List<string> subFolders = [];
+            List<string> folderFiles = [];
+
+            try
             {
-                // Skip Plex Versions and all subfolders
-                if (Path.GetFileName(dir).Equals("Plex Versions", StringComparison.OrdinalIgnoreCase))
+                // AddRange forces any access error to happen here
+                subFolders.AddRange(Directory.EnumerateDirectories(folder));
+                folderFiles.AddRange(Directory.EnumerateFiles(folder));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Skipped (cannot read): {folder} ({ex.Message})");
+                return;
+            }
+
+            foreach (var dir in subFolders)
+            {
+                // Skip Plex, NAS and system folders and all their subfolders
+                string dirName = Path.GetFileName(dir);
+                bool isSkippedName = Globals.SkippedFolders.Contains(dirName, StringComparer.OrdinalIgnoreCase);
+                bool isTrashFolder = dirName.StartsWith(Globals.SkippedFolderPrefix, StringComparison.OrdinalIgnoreCase);
+
+                if (isSkippedName || isTrashFolder)
                     continue;
+
+                // A link can point back up the tree and make the scan count files over and over
+                if (new DirectoryInfo(dir).LinkTarget != null)
+                {
+                    Console.WriteLine($"Skipped (symbolic link): {dir}");
+                    continue;
+                }
 
                 AddMediaFiles(dir, files, extensions);
             }
 
             // Collect files in this folder
-            foreach (var file in Directory.EnumerateFiles(folder))
+            foreach (var file in folderFiles)
             {
-                var ext = Path.GetExtension(file);
+                string ext = Path.GetExtension(file);
                 if (!string.IsNullOrEmpty(ext) && extensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
                     files.Add(file);
             }
